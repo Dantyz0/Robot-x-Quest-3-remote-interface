@@ -1,0 +1,370 @@
+// this is for emacs file handling -*- mode: c++; indent-tabs-mode: nil -*-
+
+// -- BEGIN LICENSE BLOCK ----------------------------------------------
+// Copyright 2019 FZI Forschungszentrum Informatik
+// Created on behalf of Universal Robots A/S
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// -- END LICENSE BLOCK ------------------------------------------------
+
+//----------------------------------------------------------------------
+/*!\file
+ *
+ * \author  Felix Exner exner@fzi.de
+ * \date    2019-04-10
+ *
+ */
+//----------------------------------------------------------------------
+
+#include "ur_client_library/rtde/data_package.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "ur_client_library/exceptions.h"
+
+namespace urcl
+{
+namespace rtde_interface
+{
+namespace
+{
+/*!
+ * \brief Whether the alternative a visitor was handed is the "type not decided yet" one.
+ *
+ * The visitors below are only reached on typed packages, but they still have to compile for every
+ * alternative of the variant.
+ */
+template <typename T>
+constexpr bool isUntyped()
+{
+  return std::is_same_v<std::decay_t<T>, std::monostate>;
+}
+
+constexpr uint64_t FNV_OFFSET_BASIS = 14695981039346656037ULL;
+constexpr uint64_t FNV_PRIME = 1099511628211ULL;
+
+uint64_t fnv1a(uint64_t hash, const uint8_t* data, const size_t length)
+{
+  for (size_t i = 0; i < length; ++i)
+  {
+    hash ^= data[i];
+    hash *= FNV_PRIME;
+  }
+  return hash;
+}
+
+uint64_t fnv1aByte(uint64_t hash, const uint8_t value)
+{
+  hash ^= value;
+  hash *= FNV_PRIME;
+  return hash;
+}
+
+uint64_t hashRecipe(const std::vector<std::string>& recipe)
+{
+  uint64_t hash = FNV_OFFSET_BASIS;
+  const uint64_t count = recipe.size();
+  hash = fnv1a(hash, reinterpret_cast<const uint8_t*>(&count), sizeof(count));
+  for (const auto& name : recipe)
+  {
+    hash = fnv1a(hash, reinterpret_cast<const uint8_t*>(name.data()), name.size());
+    // A separator so that "ab"+"c" and "a"+"bc" cannot produce the same digest.
+    hash = fnv1aByte(hash, 0);
+  }
+  return hash;
+}
+
+uint64_t hashLayout(const uint64_t recipe_hash, const uint16_t protocol_version,
+                    const std::vector<DataPackage::_rtde_type_variant>& values)
+{
+  uint64_t hash = recipe_hash;
+  hash = fnv1aByte(hash, static_cast<uint8_t>(protocol_version));
+  hash = fnv1aByte(hash, static_cast<uint8_t>(protocol_version >> 8));
+  for (const auto& value : values)
+  {
+    hash = fnv1aByte(hash, static_cast<uint8_t>(value.index()));
+  }
+  return hash;
+}
+
+void copyValues(std::vector<DataPackage::_rtde_type_variant>& destination,
+                const std::vector<DataPackage::_rtde_type_variant>& source)
+{
+  if (destination.empty())
+  {
+    return;
+  }
+  std::memcpy(destination.data(), source.data(), destination.size() * sizeof(DataPackage::_rtde_type_variant));
+}
+}  // namespace
+
+void rtde_interface::DataPackage::rebuildFieldIndex()
+{
+  field_index_.clear();
+  field_index_.reserve(recipe_.size());
+  for (size_t i = 0; i < recipe_.size(); ++i)
+  {
+    field_index_.emplace(recipe_[i], i);
+  }
+}
+
+std::optional<size_t> rtde_interface::DataPackage::fieldIndex(const std::string_view name) const
+{
+  const auto it = field_index_.find(name);
+  if (it == field_index_.end())
+  {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+std::optional<rtde_interface::DataType> rtde_interface::DataPackage::getDataType(const std::string_view name) const
+{
+  const std::optional<size_t> index = fieldIndex(name);
+  if (!index.has_value())
+  {
+    return std::nullopt;
+  }
+  return dataTypeOf(values_[*index]);
+}
+
+void rtde_interface::DataPackage::initStorage()
+{
+  values_.assign(recipe_.size(), std::monostate());
+  zeros_.assign(recipe_.size(), std::monostate());
+  rebuildFieldIndex();
+  recipe_hash_ = hashRecipe(recipe_);
+  updateLayoutHash();
+}
+
+void rtde_interface::DataPackage::updateLayoutHash()
+{
+  layout_hash_ = hashLayout(recipe_hash_, protocol_version_, values_);
+  fully_typed_ = std::none_of(values_.begin(), values_.end(), [](const _rtde_type_variant& field) {
+    return std::holds_alternative<std::monostate>(field);
+  });
+}
+
+void rtde_interface::DataPackage::setTypes(const std::vector<DataType>& types)
+{
+  if (types.size() != recipe_.size())
+  {
+    std::stringstream ss;
+    ss << "Cannot set the data types of an RTDE data package: got " << types.size() << " data types for a recipe with "
+       << recipe_.size() << " fields.";
+    throw UrException(ss.str());
+  }
+  if (!std::all_of(types.begin(), types.end(), rtde_interface::isDataType))
+  {
+    throw UrException("Unhandled RTDE data type.");
+  }
+
+  for (size_t i = 0; i < recipe_.size(); ++i)
+  {
+    values_[i] = makeValue(types[i]);
+    zeros_[i] = values_[i];
+  }
+  updateLayoutHash();
+}
+
+void rtde_interface::DataPackage::initEmpty()
+{
+  copyValues(values_, zeros_);
+}
+
+rtde_interface::DataPackage rtde_interface::DataPackage::emptyCopy() const
+{
+  // The delegated constructor allocates the storage, builds the name-to-index map and computes the
+  // recipe hash; the field types and their zero values are what this package contributes.
+  DataPackage package(recipe_, protocol_version_);
+  package.values_ = zeros_;
+  package.zeros_ = zeros_;
+  package.updateLayoutHash();
+  return package;
+}
+
+bool rtde_interface::DataPackage::copyFrom(const DataPackage& other)
+{
+  if (!isTyped())
+  {
+    URCL_LOG_ERROR("Cannot copy into an RTDE data package before the data types of its recipe are known. Those are "
+                   "reported by the robot during the RTDE handshake.");
+    return false;
+  }
+
+  // copyValues() uses memcpy. Overlapping source and destination are undefined, so a package
+  // copied onto itself has to return before that path.
+  if (this == &other)
+  {
+    return true;
+  }
+
+  // Same field names and the same type on every field, so the whole value array can go across at
+  // once. This is the path a real-time loop takes.
+  if (layout_hash_ == other.layout_hash_ && values_.size() == other.values_.size())
+  {
+    copyValues(values_, other.values_);
+    return true;
+  }
+
+  // Backwards compatibility: accept partial input packages where unset fields default to typed zeros.
+  if (recipe_hash_ != other.recipe_hash_ || values_.size() != other.values_.size())
+  {
+    return false;
+  }
+  // Validate every set field against destination types before writing to ensure atomic rejection.
+  for (size_t i = 0; i < values_.size(); ++i)
+  {
+    if (!std::holds_alternative<std::monostate>(other.values_[i]) && values_[i].index() != other.values_[i].index())
+    {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < values_.size(); ++i)
+  {
+    values_[i] = std::holds_alternative<std::monostate>(other.values_[i]) ? zeros_[i] : other.values_[i];
+  }
+  return true;
+}
+
+rtde_interface::DataPackage::~DataPackage() = default;
+
+bool rtde_interface::DataPackage::parseWith(comm::BinParser& bp)
+{
+  if (!isTyped())
+  {
+    URCL_LOG_ERROR("Cannot parse into an RTDE data package before the data types of its recipe are known. Those are "
+                   "reported by the robot during the RTDE handshake.");
+    return false;
+  }
+
+  // Same contract as serializePackage(): the bytes after the package header, so a version 2 or
+  // later payload starts with the recipe-id byte. Protocol version 3 keeps that layout.
+  if (protocol_version_ >= 2)
+  {
+    bp.parse(recipe_id_);
+  }
+
+  for (size_t i = 0; i < recipe_.size(); ++i)
+  {
+    std::visit(
+        [&bp](auto&& arg) {
+          if constexpr (!isUntyped<decltype(arg)>())
+          {
+            bp.parse(arg);
+          }
+        },
+        values_[i]);
+  }
+  return true;
+}
+
+std::string rtde_interface::DataPackage::toString() const
+{
+  std::stringstream ss;
+  for (size_t i = 0; i < recipe_.size(); ++i)
+  {
+    ss << recipe_[i] << ": ";
+    if (std::holds_alternative<uint8_t>(values_[i]))
+    {
+      ss << int(std::get<uint8_t>(values_[i]));
+    }
+    else
+    {
+      std::visit(
+          [&ss](auto&& arg) {
+            if constexpr (isUntyped<decltype(arg)>())
+            {
+              ss << "<type not known yet>";
+            }
+            else
+            {
+              ss << arg;
+            }
+          },
+          values_[i]);
+    }
+    ss << std::endl;
+  }
+  return ss.str();
+}
+
+size_t rtde_interface::DataPackage::serializePackage(uint8_t* buffer)
+{
+  if (!isTyped())
+  {
+    URCL_LOG_ERROR("Cannot serialize an RTDE data package before the data types of its recipe are known. Those are "
+                   "reported by the robot during the RTDE handshake.");
+    return 0;
+  }
+
+  uint16_t payload_size = 0;
+  if (protocol_version_ >= 2)
+  {
+    payload_size += sizeof(recipe_id_);
+  }
+
+  for (const auto& value : values_)
+  {
+    payload_size += std::visit(
+        [](auto&& arg) -> uint16_t {
+          if constexpr (isUntyped<decltype(arg)>())
+          {
+            return 0;
+          }
+          else
+          {
+            return sizeof(arg);
+          }
+        },
+        value);
+  }
+  size_t size = 0;
+  size += PackageHeader::serializeHeader(buffer, PackageType::RTDE_DATA_PACKAGE, payload_size);
+  if (protocol_version_ >= 2)
+  {
+    size += comm::PackageSerializer::serialize(buffer + size, recipe_id_);
+  }
+  for (size_t i = 0; i < values_.size(); ++i)
+  {
+    size += std::visit(
+        [&buffer, &size](auto&& arg) -> size_t {
+          if constexpr (isUntyped<decltype(arg)>())
+          {
+            return 0;
+          }
+          else
+          {
+            return comm::PackageSerializer::serialize(buffer + size, arg);
+          }
+        },
+        values_[i]);
+  }
+
+  return size;
+}
+
+bool rtde_interface::DataPackage::resetData(const std::string_view name)
+{
+  const std::optional<size_t> index = fieldIndex(name);
+  if (!index.has_value())
+  {
+    return false;
+  }
+  values_[*index] = zeros_[*index];
+  return true;
+}
+
+}  // namespace rtde_interface
+}  // namespace urcl

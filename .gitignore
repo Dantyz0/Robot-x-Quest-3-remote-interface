@@ -1,0 +1,7 @@
+build/
+install/
+log/
+.cursor/
+.claude/
+**/__pycache__/
+*.pyc

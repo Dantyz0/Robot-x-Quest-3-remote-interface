@@ -1,0 +1,1395 @@
+# HEADER_BEGIN
+
+{{BEGIN_REPLACE}}
+
+steptime = get_steptime()
+
+textmsg("ExternalControl: steptime=", steptime)
+MULT_jointstate = {{JOINT_STATE_REPLACE}}
+MULT_time = {{TIME_REPLACE}}
+MULT_velacc = {{VEL_ACC_REPLACE}}
+# Declares to the driver that this script reads trajectory points carrying a move
+# identifier. The driver checks only that the placeholder is present, and sends
+# scripts without it the shorter point record that predates move identifiers.
+TRAJECTORY_MOVE_IDS = {{TRAJECTORY_MOVE_IDS_REPLACE}}
+
+DEBUG = False
+
+STOPJ_ACCELERATION = 4.0
+
+#Constants
+SERVO_UNINITIALIZED = -1
+SERVO_IDLE = 0
+SERVO_RUNNING = 1
+
+MODE_STOPPED = -2
+MODE_UNINITIALIZED = -1
+MODE_IDLE = 0
+MODE_SERVOJ = 1
+MODE_SPEEDJ = 2
+MODE_FORWARD = 3
+MODE_SPEEDL = 4
+MODE_POSE = 5
+MODE_FREEDRIVE = 6
+MODE_TOOL_IN_CONTACT = 7
+MODE_TORQUE = 8
+
+TRAJECTORY_MODE_RECEIVE = 1
+TRAJECTORY_MODE_CANCEL = -1
+TRAJECTORY_MODE_STREAM_START = 2
+TRAJECTORY_MODE_STREAM_END = 3
+
+# Sentinel value used for trajectory_points_left while an open-ended
+# streaming trajectory is in progress. The trajectoryThread predicate
+# "trajectory_points_left > 0" stays as written; this large starting
+# value keeps the loop running until either STREAM_END converts the
+# remaining unread points to a finite count, or the producer underruns.
+# 2^31 - 1 is exactly representable in URScript (double precision).
+STREAMING_SENTINEL = 2147483647
+
+MOTION_TYPE_MOVEJ = 0
+MOTION_TYPE_MOVEL = 1
+MOTION_TYPE_MOVEP = 2
+MOTION_TYPE_MOVEC = 3
+MOTION_TYPE_OPTIMOVEJ = 4
+MOTION_TYPE_OPTIMOVEL = 5
+MOTION_TYPE_MOVEJ_POSE = 6
+MOTION_TYPE_MOVEL_JOINT = 7
+MOTION_TYPE_MOVEP_JOINT = 8
+MOTION_TYPE_MOVEC_JOINT = 9
+MOTION_TYPE_MOVEC_JOINT_POSE = 10
+MOTION_TYPE_MOVEC_POSE_JOINT = 11
+MOTION_TYPE_OPTIMOVEJ_POSE = 12
+MOTION_TYPE_OPTIMOVEL_JOINT = 13
+MOTION_TYPE_SPLINE = 51
+
+# Indexed by MOTION_TYPE_*. Must stay in sync with urcl::control::MotionType in
+# include/ur_client_library/control/motion_primitives.h. TARGET_IS_POSE says whether
+# the target is a Cartesian pose (otherwise a joint configuration), and VIA_IS_POSE
+# says the same for a movec via point. Entry 10 (MOVEC_JOINT_POSE) is a pose via
+# and a joint target. Entry 11 (MOVEC_POSE_JOINT) is a joint via and a pose target.
+TARGET_IS_POSE = [False, True, True, True, False, True, True, False, False, False, False, True, True, False]
+VIA_IS_POSE = [False, False, False, True, False, False, False, False, False, False, True, False, False, False]
+
+# Zero joint vector for initialization purposes
+ZERO_JOINT_VECTOR = [0, 0, 0, 0, 0, 0]
+JOINT_VECTOR_LENGTH = 6
+# Zero vectors for center of gravity, wrenches, and inertia.
+ZERO_SENSOR_VECTOR = [0.0, 0.0, 0.0]
+ZERO_FORCE_VECTOR = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+# ---- Wire protocol ----
+# All messages are read with socket_read_binary_integer(n, ...), which returns
+# n + 1 values: index 0 holds the number of integers read (<= 0 on timeout),
+# and the payload starts at index 1. Values are scaled integers, divided by
+# the MULT_* factor noted per field.
+SOCKET_READ_COUNT_INDEX = 0
+
+# Reverse interface, read from "reverse_socket"
+#  idx   | SERVOJ / SPEEDJ / TORQUE / SPEEDL / POSE | FORWARD                  | FREEDRIVE
+#  1     | read timeout in ms
+#  2..7  | q / qd / torque / twist / pose           | 2: TRAJECTORY_MODE_*     | 2: FREEDRIVE_MODE_*
+#        | (MULT_jointstate)                        | 3: point count           |
+#        |                                          | 4: move id               |
+#  8     | control mode (MODE_*)
+REVERSE_INTERFACE_DATA_DIMENSION = 8
+REVERSE_READ_TIMEOUT_INDEX = 1
+REVERSE_PAYLOAD_INDEX = 2
+REVERSE_TRAJECTORY_ACTION_INDEX = 2
+REVERSE_TRAJECTORY_POINT_COUNT_INDEX = 3
+REVERSE_TRAJECTORY_MOVE_ID_INDEX = 4
+REVERSE_FREEDRIVE_ACTION_INDEX = 2
+REVERSE_CONTROL_MODE_INDEX = REVERSE_INTERFACE_DATA_DIMENSION
+
+# Trajectory point, read from "trajectory_socket"
+#  idx    | joint / cartesian move  | movej / optimovej    | movec            | spline
+#  1..6   | target (q or pose)      | target (q or pose)   | target           | q
+#  7..12  | unused                  | q-near seed          | via point        | qd (MULT_velacc)
+#  13..18 | vel, acc, unused        | vel, acc, has q-near | vel, acc, mode   | qdd (MULT_velacc)
+#  19     | time (MULT_time)
+#  20     | blend radius (MULT_time)                                         | spline type (SPLINE_*)
+#  21     | point type (MOTION_TYPE_*)
+#  22     | move id
+# Targets, via points, q-near, vel, acc and mode are scaled with MULT_jointstate.
+TRAJ_BLOCK1_INDEX = 1
+TRAJ_BLOCK2_INDEX = TRAJ_BLOCK1_INDEX + JOINT_VECTOR_LENGTH
+TRAJ_BLOCK3_INDEX = TRAJ_BLOCK2_INDEX + JOINT_VECTOR_LENGTH
+TRAJ_TARGET_INDEX = TRAJ_BLOCK1_INDEX
+TRAJ_VIA_INDEX = TRAJ_BLOCK2_INDEX
+TRAJ_QNEAR_INDEX = TRAJ_BLOCK2_INDEX
+TRAJ_SPLINE_QD_INDEX = TRAJ_BLOCK2_INDEX
+TRAJ_SPLINE_QDD_INDEX = TRAJ_BLOCK3_INDEX
+TRAJ_VELOCITY_INDEX = TRAJ_BLOCK3_INDEX
+TRAJ_ACCELERATION_INDEX = TRAJ_BLOCK3_INDEX + 1
+TRAJ_MOTION_PARAMETER_INDEX = TRAJ_BLOCK3_INDEX + 2
+TRAJ_TIME_INDEX = TRAJ_BLOCK3_INDEX + JOINT_VECTOR_LENGTH
+TRAJ_BLEND_INDEX = TRAJ_TIME_INDEX + 1
+TRAJ_SPLINE_TYPE_INDEX = TRAJ_BLEND_INDEX
+TRAJ_POINT_TYPE_INDEX = TRAJ_BLEND_INDEX + 1
+TRAJ_MOVE_ID_INDEX = TRAJ_POINT_TYPE_INDEX + 1
+# The last index equals the payload length because the payload starts at index 1.
+TRAJECTORY_DATA_DIMENSION = TRAJ_MOVE_ID_INDEX
+
+# Script command, read from "script_command_socket"
+#  idx    | command
+#  1      | command id (ZERO_FTSENSOR, SET_PAYLOAD, ...)
+#  2..    | payload, depending on the command:
+#         | SET_PAYLOAD                2: mass, 3..5: cog
+#         | SET_TARGET_PAYLOAD         2: mass, 3..5: cog, 6..11: inertia, 12: transition time (MULT_time)
+#         | SET_GRAVITY                2..4: gravity
+#         | SET_TOOL_VOLTAGE           2: voltage
+#         | SET_TOOL_T2_VOLTAGE        2: voltage
+#         | SET_TCP_OFFSET             2..7: tcp pose
+#         | START_FORCE_MODE           2..7: task frame, 8..13: selection vector, 14..19: wrench,
+#         |                            20: force type, 21..26: limits, 27: damping, 28: gain scaling
+#         | SET_FRICTION_COMPENSATION  2: enabled
+#         | SET_FRICTION_SCALES        2..7: viscous scale, 8..13: coulomb scale
+#         | FT_RTDE_INPUT_ENABLE       2: enabled, 3: sensor mass, 4..6: sensor offset, 7..9: sensor cog
+# Payload values other than flags are scaled with MULT_jointstate unless noted.
+SCRIPT_COMMAND_DATA_DIMENSION = 28
+SCRIPT_CMD_ID_INDEX = 1
+SCRIPT_CMD_MASS_INDEX = 2
+SCRIPT_CMD_COG_INDEX = 3
+SCRIPT_CMD_INERTIA_INDEX = 6
+SCRIPT_CMD_TRANSITION_TIME_INDEX = 12
+SCRIPT_CMD_GRAVITY_INDEX = 2
+SCRIPT_CMD_TOOL_VOLTAGE_INDEX = 2
+SCRIPT_CMD_TCP_OFFSET_INDEX = 2
+SCRIPT_CMD_FORCE_TASK_FRAME_INDEX = 2
+SCRIPT_CMD_FORCE_SELECTION_VECTOR_INDEX = 8
+SCRIPT_CMD_FORCE_WRENCH_INDEX = 14
+SCRIPT_CMD_FORCE_TYPE_INDEX = 20
+SCRIPT_CMD_FORCE_LIMITS_INDEX = 21
+SCRIPT_CMD_FORCE_DAMPING_INDEX = 27
+SCRIPT_CMD_FORCE_GAIN_SCALING_INDEX = 28
+SCRIPT_CMD_FRICTION_COMP_ENABLED_INDEX = 2
+SCRIPT_CMD_VISCOUS_SCALE_INDEX = 2
+SCRIPT_CMD_COULOMB_SCALE_INDEX = 8
+SCRIPT_CMD_FT_ENABLED_INDEX = 2
+SCRIPT_CMD_FT_SENSOR_MASS_INDEX = 3
+SCRIPT_CMD_FT_SENSOR_OFFSET_INDEX = 4
+SCRIPT_CMD_FT_SENSOR_COG_INDEX = 7
+
+# Extract array data from socket_read vector and scale each value by multiplier.
+def extract_array_data(data, multiplier, offset, ret_type):
+  local ret = ret_type
+  local idx = 0
+  while idx < length(ret):
+    ret[idx] = data[idx + offset]
+    idx = idx + 1
+  end
+  return ret / multiplier
+end
+
+def extract_pose_data(data, multiplier, offset):
+  local ret = p[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  local idx = 0
+  while idx < 6:
+    ret[idx] = data[idx + offset] / multiplier
+    idx = idx + 1
+  end
+  return ret
+end
+
+# Pose or joint configuration from one block of a trajectory point.
+def extract_target_pos(data, offset, is_pose):
+  if is_pose:
+    return extract_pose_data(data, MULT_jointstate, offset)
+  end
+  return extract_array_data(data, MULT_jointstate, offset, ZERO_JOINT_VECTOR)
+end
+
+# Joint configuration for movej and optimovej. A pose target is solved with
+# get_inverse_kin. The seed is the q-near carried by the point, or the current
+# joint positions when the point has none. A joint target is returned unchanged.
+def extract_q_target(data, is_pose):
+  if is_pose:
+    local target_pose = extract_pose_data(data, MULT_jointstate, TRAJ_TARGET_INDEX)
+    local qnear = get_joint_positions()
+    if data[TRAJ_MOTION_PARAMETER_INDEX] != 0:
+      qnear = extract_array_data(data, MULT_jointstate, TRAJ_QNEAR_INDEX, ZERO_JOINT_VECTOR)
+    end
+    return get_inverse_kin(target_pose, qnear)
+  end
+  return extract_array_data(data, MULT_jointstate, TRAJ_TARGET_INDEX, ZERO_JOINT_VECTOR)
+end
+
+def urcl_optimovej(target, a, v, r):
+  {% if ROBOT_SOFTWARE_VERSION >= v5.21.0 %}
+    {% if ROBOT_SOFTWARE_VERSION < v6.0.0 %}
+  optimovej(target, a = a, v = v, r = r)
+    {% elif ROBOT_SOFTWARE_VERSION >= v10.8.0 %}
+  optimovej(target, a = a, v = v, r = r)
+    {% else %}
+  popup("Optimovej is only supported from software 10.8.0 and upwards.", error=True, blocking=False)
+    {% endif %}
+  {% else %}
+  popup("Optimovej is only supported from software 5.21.0 and upwards.", error=True, blocking=False)
+  {% endif %}
+  if DEBUG:
+    textmsg(str_cat("optimovej(", str_cat(
+      str_cat("goal=", to_str(target)), str_cat(
+        str_cat(", a=", a), str_cat(
+          str_cat(", v=", v), str_cat(
+            str_cat(", r=", r), ")"))))))
+  end
+end
+
+def urcl_optimovel(target, a, v, r):
+  {% if ROBOT_SOFTWARE_VERSION >= v5.21.0 %}
+    {% if ROBOT_SOFTWARE_VERSION < v6.0.0 %}
+  optimovel(target, a = a, v = v, r = r)
+    {% elif ROBOT_SOFTWARE_VERSION >= v10.8.0 %}
+  optimovel(target, a = a, v = v, r = r)
+    {% else %}
+  popup("Optimovel is only supported from software 10.8.0 and upwards.", error=True, blocking=False)
+    {% endif %}
+  {% else %}
+  popup("Optimovel is only supported from software 5.21.0 and upwards.", error=True, blocking=False)
+  {% endif %}
+  if DEBUG:
+    textmsg(str_cat("optimovel(", str_cat(
+      str_cat("goal=", to_str(target)), str_cat(
+        str_cat(", a=", a), str_cat(
+          str_cat(", v=", v), str_cat(
+            str_cat(", r=", r), ")"))))))
+  end
+end
+
+# How many points may be discarded in a row before the discarding thread yields.
+# A long run of points left over from an earlier move would otherwise starve the
+# other threads, which is why clearTrajectoryPointsThread yields as it drains.
+TRAJECTORY_DISCARD_SYNC_LIMIT = 10
+
+TRAJECTORY_RESULT_SUCCESS = 0
+TRAJECTORY_RESULT_CANCELED = 1
+TRAJECTORY_RESULT_FAILURE = 2
+
+ZERO_FTSENSOR = 0
+SET_PAYLOAD = 1
+SET_TOOL_VOLTAGE = 2
+START_FORCE_MODE = 3
+END_FORCE_MODE = 4
+START_TOOL_CONTACT = 5
+END_TOOL_CONTACT = 6
+SET_FRICTION_COMPENSATION = 7
+FT_RTDE_INPUT_ENABLE = 8
+SET_GRAVITY = 9
+SET_TCP_OFFSET = 10
+SET_FRICTION_SCALES = 11
+SET_TARGET_PAYLOAD = 12
+SET_TOOL_T2_VOLTAGE = 13
+
+FREEDRIVE_MODE_START = 1
+FREEDRIVE_MODE_STOP = -1
+
+UNTIL_TOOL_CONTACT_RESULT_SUCCESS = 0
+UNTIL_TOOL_CONTACT_RESULT_CANCELED = 1
+
+SPLINE_CUBIC = 1
+SPLINE_QUINTIC = 2
+
+# Maximum allowable joint speed in rad/s
+MAX_JOINT_SPEED = 6.283185
+
+# Any motion commands resulting in a velocity higher than that will be ignored.
+JOINT_IGNORE_SPEED = 20.0
+
+# Friction compensation mode: which set command was received last (or NotSet if none)
+FRICTION_COMP_MODE_NOT_SET = 0
+FRICTION_COMP_MODE_FRICTION_LEGACY = 1
+FRICTION_COMP_MODE_FRICTION_SCALES = 2
+
+#Global variables are also showed in the Teach pendants variable list
+global violation_popup_counter = 0
+global cmd_servo_state = SERVO_UNINITIALIZED
+global cmd_servo_qd = ZERO_JOINT_VECTOR
+global cmd_torque = ZERO_JOINT_VECTOR
+global cmd_servo_q = get_joint_positions()
+global cmd_servo_q_last = cmd_servo_q
+global cmd_twist = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+global extrapolate_count = 0
+global extrapolate_max_count = 0
+global control_mode = MODE_UNINITIALIZED
+global trajectory_points_left = 0
+global trajectory_streaming = False
+# The identifier of the move being executed, announced by the control message
+# that begins it. Every trajectory point carries the identifier of the move it
+# was written for, so we can recognize points belonging to a move that has
+# already ended and discard them. A value of 0 belongs to no move.
+global trajectory_move_id = 0
+global spline_qdd = ZERO_JOINT_VECTOR
+global spline_qd = ZERO_JOINT_VECTOR
+global tool_contact_running = False
+global trajectory_result = 0
+global friction_compensation_mode = FRICTION_COMP_MODE_NOT_SET
+global deprecated_friction_compensation_enabled = True
+global viscous_scale = ZERO_JOINT_VECTOR
+global coulomb_scale = ZERO_JOINT_VECTOR
+
+# Global thread variables
+thread_move = 0
+thread_trajectory = 0
+thread_script_commands = 0
+thread_clear = 0
+
+# Global thread flags
+global trajectory_cleanup_running = False
+
+###
+# @brief Function to verify whether the specified target can be reached within the defined time frame while staying within
+# the robot's speed limits
+#
+# @param target array is the joint target to reach
+# @param time float is the time to reach the target
+#
+# @returns bool true if the target is reachable within the robot's speed limits, false otherwise
+###
+def targetWithinLimits(step_start, step_end, time):
+  local idx = 0
+  while idx < JOINT_VECTOR_LENGTH:
+    local velocity = norm(step_end[idx] - step_start[idx]) / time
+    if velocity > JOINT_IGNORE_SPEED:
+      local str = str_cat(
+        str_cat("Velocity ", velocity), str_cat(
+          str_cat(" required in joint ", idx), str_cat(
+            str_cat(" to go from ", step_start[idx]), str_cat(
+              str_cat(" to ", step_end[idx]), str_cat(
+                str_cat(" within ", time), " seconds is exceeding the joint velocity limits. Ignoring commands until a valid command is received.")))))
+      if violation_popup_counter == 0:
+        # We want a popup when an invalid commant is sent. As long as we keep sending invalid
+        # commands, we do not want to repeat the popup.
+        popup(str, title="External Control speed limit", blocking=False, warning=True)
+      end
+      if violation_popup_counter * get_steptime() % 5.0 == 0:
+        # We want to have a log printed regularly. We are receiving motion commands that are not
+        # feasible. The user should have a chance to know about this.
+        textmsg(str)
+        textmsg("start configuration: ", step_start)
+        textmsg("end   configuration: ", step_end)
+      end
+      violation_popup_counter = violation_popup_counter + 1
+      return False
+    end
+    idx = idx + 1
+  end
+  if violation_popup_counter > 0:
+    textmsg("Received valid command. Resuming execution.")
+    violation_popup_counter = 0
+  end
+  return True
+end
+
+def trajectory_result_to_str(trajectory_result):
+  if trajectory_result == TRAJECTORY_RESULT_SUCCESS:
+    return "SUCCESS"
+  end
+  if trajectory_result == TRAJECTORY_RESULT_CANCELED:
+    return "CANCELED"
+  end
+  if trajectory_result == TRAJECTORY_RESULT_FAILURE:
+    return "FAILURE"
+  end
+  return "UNKNOWN"
+end
+
+def terminateProgram():
+  textmsg("Terminating robot program due to targets sent to the robot is violating robot constraints.")
+  stopj(STOPJ_ACCELERATION)
+  halt
+end
+
+def set_servo_setpoint(q):
+  cmd_servo_state = SERVO_RUNNING
+  if targetWithinLimits(cmd_servo_q, q, steptime):
+    cmd_servo_q_last = cmd_servo_q
+    cmd_servo_q = q
+  # If the target has been interpolating too far away from the robot, so it would trigger the limit
+  # check, but the target is close to where the robot currently is, also accept the command.
+  # This can, for example, happen if a command series was too fast for the robot to follow, which
+  # triggers a path deviation on the commanding side and that is mitigated by a hold-position
+  # command.
+  elif targetWithinLimits(get_joint_positions(), q, steptime):
+    cmd_servo_q_last = cmd_servo_q
+    cmd_servo_q = q
+  end
+end
+
+def extrapolate():
+  cmd_servo_q_last = cmd_servo_q
+  cmd_servo_q = cmd_servo_q + (get_target_joint_speeds() * steptime)
+  return cmd_servo_q
+end
+
+thread servoThread():
+  textmsg("ExternalControl: Starting servo thread")
+  state = SERVO_IDLE
+  while control_mode == MODE_SERVOJ:
+    enter_critical
+    q = cmd_servo_q
+    do_extrapolate = False
+    if (cmd_servo_state == SERVO_IDLE):
+      do_extrapolate = True
+    end
+    state = cmd_servo_state
+    if cmd_servo_state > SERVO_UNINITIALIZED:
+      cmd_servo_state = SERVO_IDLE
+    end
+
+    if do_extrapolate:
+      extrapolate_count = extrapolate_count + 1
+      if extrapolate_count > extrapolate_max_count:
+        extrapolate_max_count = extrapolate_count
+      end
+
+      q = extrapolate()
+      servoj(q, t=steptime, {{SERVO_J_REPLACE}})
+
+    elif state == SERVO_RUNNING:
+      extrapolate_count = 0
+      servoj(q, t=steptime, {{SERVO_J_REPLACE}})
+    else:
+      extrapolate_count = 0
+      sync()
+    end
+    exit_critical
+  end
+  textmsg("ExternalControl: servo thread ended")
+  stopj(STOPJ_ACCELERATION)
+end
+
+# Helpers for speed control
+def set_speed(qd):
+  cmd_servo_qd = qd
+  control_mode = MODE_SPEEDJ
+end
+
+thread speedThread():
+  textmsg("ExternalControl: Starting speed thread")
+  while control_mode == MODE_SPEEDJ:
+    qd = cmd_servo_qd
+    speedj(qd, 40.0, steptime)
+  end
+  textmsg("ExternalControl: speedj thread ended")
+  stopj(STOPJ_ACCELERATION)
+end
+
+# Helpers for torque control
+def set_torque(target_torque):
+  cmd_torque = target_torque
+  control_mode = MODE_TORQUE
+end
+
+thread torqueThread():
+  textmsg("ExternalControl: Starting torque thread")
+  while control_mode == MODE_TORQUE:
+    torque = cmd_torque
+    {% if ROBOT_SOFTWARE_VERSION < v6.0.0 %}
+      {% if ROBOT_SOFTWARE_VERSION >= v5.23.0 %}
+    if friction_compensation_mode == FRICTION_COMP_MODE_FRICTION_SCALES:
+        {% if ROBOT_SOFTWARE_VERSION < v5.25.1 %}
+      popup("Friction scales (viscous_scale/coulomb_scale) are supported from PolyScope 5.25.1. This robot runs an older version.", error=True, blocking=True)
+        {% else %}
+      direct_torque(torque, viscous_scale=viscous_scale, coulomb_scale=coulomb_scale)
+        {% endif %}
+    elif friction_compensation_mode == FRICTION_COMP_MODE_FRICTION_LEGACY:
+      direct_torque(torque, friction_comp=deprecated_friction_compensation_enabled)
+    else:
+      direct_torque(torque) # Uses robot defaults
+    end
+      {% else %}
+    popup("Torque control is only supported from software 5.23.0 and upwards.", error=True, blocking=True)
+      {% endif %}
+    {% elif ROBOT_SOFTWARE_VERSION >= v10.11.0 %}
+    if friction_compensation_mode == FRICTION_COMP_MODE_FRICTION_SCALES:
+      {% if ROBOT_SOFTWARE_VERSION < v10.12.1 %}
+      popup("Friction scales (viscous_scale/coulomb_scale) are supported from PolyScope X 10.12.1. This robot runs an older version.", error=True, blocking=True)
+      {% else %}
+      direct_torque(torque, viscous_scale=viscous_scale, coulomb_scale=coulomb_scale)
+      {% endif %}
+    elif friction_compensation_mode == FRICTION_COMP_MODE_FRICTION_LEGACY:
+      direct_torque(torque, friction_comp=deprecated_friction_compensation_enabled)
+    else:
+      direct_torque(torque) # Uses robot defaults
+    end
+    {% else %}
+    popup("Torque control is only supported from software 10.11.0 and upwards.", error=True, blocking=True)
+    {% endif %}
+  end
+  textmsg("ExternalControl: torque thread ended")
+  stopj(STOPJ_ACCELERATION)
+end
+
+# Function return value (bool) determines whether the robot is moving after this spline segment or
+# not.
+def cubicSplineRun(end_q, end_qd, time, is_last_point=False, is_first_point=False):
+  local str = str_cat(end_q, str_cat(end_qd, time))
+  textmsg("Cubic spline arg: ", str)
+
+  local start_q = get_joint_positions()
+  # Zero time means infinite velocity to reach the target and is therefore impossible
+  if time <= 0.0:
+    if is_first_point and time == 0.0:
+      # If users specify the current joint position with time 0 that may be fine, in that case just
+      # ignore that point
+      local distance = norm(end_q - start_q)
+      if distance < 0.01:
+        local splineTimerTraveled = 0.0
+        # USED_IN_TEST_SPLINE_INTERPOLATION write_output_float_register(1, splineTimerTraveled)
+        textmsg("Ignoring first point with time 0")
+        return False
+      end
+    end
+    error_str = "Spline time shouldn't be zero as it would require infinite velocity to reach the target. Canceling motion."
+    textmsg(error_str)
+    trajectory_result = TRAJECTORY_RESULT_CANCELED
+    popup(error_str, title="External Control error", blocking=False, error=True)
+    return False
+  elif targetWithinLimits(start_q, end_q, time):
+    local start_qd = spline_qd
+
+    # Coefficients0 is not included, since we do not need to calculate the position
+    local coefficients1 = start_qd
+    local coefficients2 = (-3 * start_q + end_q * 3 - start_qd * 2 * time - end_qd * time) / pow(time, 2)
+    local coefficients3 = (2 * start_q - 2 * end_q + start_qd * time + end_qd * time) / pow(time, 3)
+    local coefficients4 = ZERO_JOINT_VECTOR
+    local coefficients5 = ZERO_JOINT_VECTOR
+    jointSplineRun(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, time, is_last_point)
+    return True and (is_last_point == False)
+  else:
+    trajectory_result = TRAJECTORY_RESULT_CANCELED
+    return False
+  end
+end
+
+# Function return value (bool) determines whether the robot is moving after this spline segment or
+# not.
+def quinticSplineRun(end_q, end_qd, end_qdd, time, is_last_point=False, is_first_point=False):
+  local str = str_cat(end_q, str_cat(end_qd, str_cat(end_qdd, time)))
+  textmsg("Quintic spline arg: ", str)
+
+  local start_q = get_joint_positions()
+  # Zero time means infinite velocity to reach the target and is therefore impossible
+  if time <= 0.0:
+    if is_first_point and time == 0.0:
+      # If users specify the current joint position with time 0 that may be fine, in that case just
+      # ignore that point
+      local distance = norm(end_q - start_q)
+      if distance < 0.01:
+        return False
+      end
+    end
+    error_str = "Spline time shouldn't be zero as it would require infinite velocity to reach the target. Canceling motion."
+    textmsg(error_str)
+    trajectory_result = TRAJECTORY_RESULT_CANCELED
+    popup(error_str, title="External Control error", blocking=False, error=True)
+    return False
+  elif targetWithinLimits(start_q, end_q, time):
+    local start_qd = spline_qd
+    local start_qdd = spline_qdd
+
+    # Pre-calculate coefficients
+    local TIME2 = pow(time, 2)
+    # Coefficients0 is not included, since we do not need to calculate the position
+    local coefficients1 = start_qd
+    local coefficients2 = 0.5 * start_qdd
+    local coefficients3 = (-20.0 * start_q + 20.0 * end_q - 3.0 * start_qdd * TIME2 + end_qdd * TIME2 - 12.0 * start_qd * time - 8.0 * end_qd * time) / (2.0 * pow(time, 3))
+    local coefficients4 = (30.0 * start_q - 30.0 * end_q + 3.0 * start_qdd * TIME2 - 2.0 * end_qdd * TIME2 + 16.0 * start_qd * time + 14.0 * end_qd * time) / (2.0 * pow(time, 4))
+    local coefficients5 = (-12.0 * start_q + 12.0 * end_q - start_qdd * TIME2 + end_qdd * TIME2 - 6.0 * start_qd * time - 6.0 * end_qd * time) / (2.0 * pow(time, 5))
+    jointSplineRun(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, time, is_last_point)
+    return True and (is_last_point == False)
+  else:
+    trajectory_result = TRAJECTORY_RESULT_CANCELED
+    return False
+  end
+end
+
+def jointSplineRun(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTotalTravelTime, is_last_point):
+  # Initialize variables
+  local splineTimerTraveled = 0.0
+  local scaled_step_time = get_steptime()
+  local scaling_factor = 1.0
+  local is_slowing_down = False
+  local slowing_down_time = 0.0
+
+  # Interpolate the spline in whole time steps
+  while (splineTotalTravelTime - splineTimerTraveled) > get_steptime():
+    local time_left = splineTotalTravelTime - splineTimerTraveled
+
+    # Maximum deceleration in rad/s^2
+    local max_deceleration = 15
+    # The time needed to decelerate with 15 rad/s^2 to reach zero velocity when we move at maximum velocity.
+    local deceleration_time = MAX_JOINT_SPEED / max_deceleration
+
+    # If the velocity is too large close to the end of the trajectory we scale the
+    # trajectory, such that we follow the positional part of the trajectory, but end with zero velocity.
+    if (time_left <= deceleration_time) and (is_last_point == True):
+      if is_slowing_down == False:
+
+        # Peek what the joint velocities will be if we take a full time step
+        local qd = jointSplinePeek(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTimerTraveled + get_steptime())
+        # Compute the time left to decelerate if we take a full time step
+        local x = deceleration_time - (time_left - get_steptime())
+        is_slowing_down = checkSlowDownRequired(x, qd, max_deceleration)
+
+        if is_slowing_down == True:
+          # This will ensure that we scale the trajectory right away
+          slowing_down_time = time_left + get_steptime()
+          textmsg("Velocity is too fast towards the end of the trajectory. The robot will be slowing down, while following the positional part of the trajectory.")
+        end
+      end
+
+      if is_slowing_down == True:
+        # Compute scaling factor based on time left and total slowing down time
+        scaling_factor = time_left / slowing_down_time
+        scaled_step_time = get_steptime() * scaling_factor
+      end
+    end
+
+    splineTimerTraveled = splineTimerTraveled + scaled_step_time
+    jointSplineStep(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTimerTraveled, get_steptime(), scaling_factor, is_slowing_down)
+  end
+
+  # Make sure that we approach zero velocity slowly, when slowing down
+  if is_slowing_down == True:
+    local time_left = splineTotalTravelTime - splineTimerTraveled
+
+    while time_left >= 1e-5:
+      time_left = splineTotalTravelTime - splineTimerTraveled
+      # Compute scaling factor based on time left and total slowing down time
+      scaling_factor = time_left / slowing_down_time
+      scaled_step_time = get_steptime() * scaling_factor
+
+      splineTimerTraveled = splineTimerTraveled + scaled_step_time
+
+      jointSplineStep(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTimerTraveled, get_steptime(), scaling_factor, is_slowing_down)
+    end
+    scaling_factor = 0.0
+  end
+
+  # Last part of the spline which uses less than one time step
+  local timeLeftToTravel = splineTotalTravelTime - splineTimerTraveled
+
+  # To round off the float to the steptime step when it is very close to that number (1e-15)
+  if timeLeftToTravel == get_steptime():
+    timeLeftToTravel = get_steptime()
+  end
+
+  jointSplineStep(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTotalTravelTime, timeLeftToTravel, scaling_factor, is_slowing_down)
+end
+
+def jointSplineStep(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTimerTraveled, timestep, scaling_factor, is_slowing_down = False):
+  local last_spline_qd = spline_qd
+  spline_qd = coefficients1 + 2.0 * splineTimerTraveled * coefficients2 + 3.0 * pow(splineTimerTraveled, 2) * coefficients3 + 4.0 * pow(splineTimerTraveled, 3) * coefficients4 + 5.0 * pow(splineTimerTraveled, 4) * coefficients5
+  spline_qdd = 2.0 * coefficients2 + 6.0 * splineTimerTraveled * coefficients3 + 12.0 * pow(splineTimerTraveled, 2) * coefficients4 + 20.0 * pow(splineTimerTraveled, 3) * coefficients5
+
+  spline_qd = spline_qd * scaling_factor
+
+  # Calculate the max needed qdd arg for speedj to distribute the velocity change over the whole timestep no matter the speed slider value
+  qdd_max = list_max_norm((spline_qd - last_spline_qd) / timestep)
+  # USED_IN_TEST_SPLINE_INTERPOLATION write_output_float_register(1, splineTimerTraveled)
+  speedj(spline_qd, qdd_max, timestep)
+end
+
+# Helper function to see what the velocity will be if we take a full step
+def jointSplinePeek(coefficients1, coefficients2, coefficients3, coefficients4, coefficients5, splineTimerTraveled):
+  local qd = coefficients1 + 2.0 * splineTimerTraveled * coefficients2 + 3.0 * pow(splineTimerTraveled, 2) * coefficients3 + 4.0 * pow(splineTimerTraveled, 3) * coefficients4 + 5.0 * pow(splineTimerTraveled, 4) * coefficients5
+  return qd
+end
+
+
+###
+# @brief Helper function to figure out if we need to slown down velocity at the last part of the last spline segment.
+#
+# The max_speed and max_deceleration is used to compute a linear velocity profile as function of the time left to decelerate,
+# then we can use the time left to decelerate to find the maximum allowed speed given the time we have left. If we are above
+# the maximum allowed speed, we start slowing down.
+#
+# @param x float is the time left to decelerate
+# @param qd array is the velocity if we take a full step ahead in the spline
+# @param max_deceleration float is the maximum allowed deceleration 15 rad/s^2
+#
+# @returns bool True if slow don is required, false otherwise
+###
+def checkSlowDownRequired(x, qd, max_deceleration):
+  local max_allowable_speed = MAX_JOINT_SPEED - x * max_deceleration
+  local idx = 0
+  while idx < JOINT_VECTOR_LENGTH:
+    if norm(qd[idx]) > max_allowable_speed:
+      return True
+    end
+    idx = idx + 1
+  end
+  return False
+end
+
+###
+# @brief Find the maximum value in a list the list must be of non-zero length and contain numbers
+# @param list array list
+###
+def list_max_norm(list):
+  # ensure we have something to iterate over
+  local length = get_list_length(list)
+  if  length < 1:
+    popup("Getting the maximum of an empty list is impossible in list_max().", error = True, blocking = True)
+    textmsg("Getting the maximum of an empty list is impossible in list_max()")
+    halt
+  end
+
+  # search for maximum
+  local i = 1
+  local max = norm(list[0])
+  while i < length:
+    local tmp = norm(list[i])
+    if tmp > max:
+      max = tmp
+    end
+    i = i + 1
+  end
+
+  return max
+end
+
+thread trajectoryThread():
+  textmsg("Executing trajectory. Number of points: ", trajectory_points_left)
+  local is_first_point = True
+  local is_robot_moving = False
+  # Snapshot streaming-ness at thread spawn so the underrun else-branch
+  # can distinguish a clean post-STREAM_END drain (flag has since been
+  # cleared) from a mid-stream underrun (flag still set).
+  local was_streaming_at_start = trajectory_streaming
+  local my_move_id = trajectory_move_id
+  local discarded_points = 0
+  local reported_move_id_mismatch = False
+  spline_qdd = ZERO_JOINT_VECTOR
+  spline_qd = ZERO_JOINT_VECTOR
+  enter_critical
+  trajectory_result = TRAJECTORY_RESULT_SUCCESS
+
+  while trajectory_result == TRAJECTORY_RESULT_SUCCESS and trajectory_points_left > 0:
+    local timeout = 0.5
+    if is_robot_moving:
+      timeout = get_steptime()
+    end
+    #reading trajectory point + blend radius + type of point (cartesian/joint based) + move id
+    local raw_point = socket_read_binary_integer(TRAJECTORY_DATA_DIMENSION, "trajectory_socket", timeout)
+    # Note that we count the point down before knowing whether one arrived, so a
+    # read which timed out still spends one. Moving this into the success branch
+    # below would mean revisiting the underrun predicate that was written against
+    # its placement here, and nothing depends on the count being exact any longer
+    # now that points are recognized by the move they name.
+    trajectory_points_left = trajectory_points_left - 1
+
+    if raw_point[SOCKET_READ_COUNT_INDEX] > 0 and raw_point[TRAJ_MOVE_ID_INDEX] != my_move_id:
+      # This point belongs to some other move, whose producer had not yet learned
+      # that it had ended. It is not ours to execute and was never part of our
+      # total, so we give back the count we spent reading it. An identifier ahead
+      # of our own would mean points arriving for a move we were never told
+      # about, which we can do no better with than discard as well.
+      #
+      # Move identifiers are opt in, and a caller who opts in sets a non-zero one on
+      # both the reverse and the trajectory interface. A mismatch with a zero on
+      # exactly one side is therefore not staleness but a caller that set only one
+      # of them, and every point of this move will be discarded the same way. Say
+      # so once, since otherwise the move just appears to starve.
+      if (my_move_id == 0 or raw_point[TRAJ_MOVE_ID_INDEX] == 0) and not reported_move_id_mismatch:
+        textmsg("Move identifier set on only one interface, discarding points. ", str_cat(str_cat("move id: ", my_move_id), str_cat(", point move id: ", raw_point[TRAJ_MOVE_ID_INDEX])))
+        reported_move_id_mismatch = True
+      end
+      trajectory_points_left = trajectory_points_left + 1
+      discarded_points = discarded_points + 1
+      if discarded_points >= TRAJECTORY_DISCARD_SYNC_LIMIT:
+        sync()
+        discarded_points = 0
+      end
+    elif raw_point[SOCKET_READ_COUNT_INDEX] > 0:
+      local tmptime = raw_point[TRAJ_TIME_INDEX] / MULT_time
+      local blend_radius = raw_point[TRAJ_BLEND_INDEX] / MULT_time
+      local is_last_point = False
+      if trajectory_points_left == 0:
+        blend_radius = 0.0
+        is_last_point = True
+      end
+
+      local velocity = raw_point[TRAJ_VELOCITY_INDEX] / MULT_jointstate
+      local acceleration = raw_point[TRAJ_ACCELERATION_INDEX] / MULT_jointstate
+
+      local point_type = raw_point[TRAJ_POINT_TYPE_INDEX]
+      local recognized = True
+      # Joint spline point
+      if point_type == MOTION_TYPE_SPLINE:
+        local q = extract_array_data(raw_point, MULT_jointstate, TRAJ_TARGET_INDEX, ZERO_JOINT_VECTOR)
+
+        # Cubic spline
+        if raw_point[TRAJ_SPLINE_TYPE_INDEX] == SPLINE_CUBIC:
+          qd = extract_array_data(raw_point, MULT_velacc, TRAJ_SPLINE_QD_INDEX, ZERO_JOINT_VECTOR)
+          is_robot_moving = cubicSplineRun(q, qd, tmptime, is_last_point, is_first_point)
+
+          # reset old acceleration
+          spline_qdd = ZERO_JOINT_VECTOR
+
+          # Quintic spline
+        elif raw_point[TRAJ_SPLINE_TYPE_INDEX] == SPLINE_QUINTIC:
+          qd = extract_array_data(raw_point, MULT_velacc, TRAJ_SPLINE_QD_INDEX, ZERO_JOINT_VECTOR)
+          qdd = extract_array_data(raw_point, MULT_velacc, TRAJ_SPLINE_QDD_INDEX, ZERO_JOINT_VECTOR)
+          is_robot_moving = quinticSplineRun(q, qd, qdd, tmptime, is_last_point, is_first_point)
+        else:
+          textmsg("Unknown spline type given:", raw_point[TRAJ_POINT_TYPE_INDEX])
+          request_trajectory_cleanup()
+          stopj(STOPJ_ACCELERATION)
+          wait_for_trajectory_cleanup()
+          trajectory_result = TRAJECTORY_RESULT_FAILURE
+        end
+      elif point_type == MOTION_TYPE_MOVEJ or point_type == MOTION_TYPE_MOVEJ_POSE:
+        movej(extract_q_target(raw_point, TARGET_IS_POSE[point_type]), a = acceleration, v = velocity, t = tmptime, r = blend_radius)
+      elif point_type == MOTION_TYPE_OPTIMOVEJ or point_type == MOTION_TYPE_OPTIMOVEJ_POSE:
+        urcl_optimovej(extract_q_target(raw_point, TARGET_IS_POSE[point_type]), acceleration, velocity, blend_radius)
+      elif point_type == MOTION_TYPE_MOVEL or point_type == MOTION_TYPE_MOVEL_JOINT:
+        movel(extract_target_pos(raw_point, TRAJ_TARGET_INDEX, TARGET_IS_POSE[point_type]), a = acceleration, v = velocity, t = tmptime, r = blend_radius)
+      elif point_type == MOTION_TYPE_MOVEP or point_type == MOTION_TYPE_MOVEP_JOINT:
+        movep(extract_target_pos(raw_point, TRAJ_TARGET_INDEX, TARGET_IS_POSE[point_type]), a = acceleration, v = velocity, r = blend_radius)
+      elif point_type == MOTION_TYPE_OPTIMOVEL or point_type == MOTION_TYPE_OPTIMOVEL_JOINT:
+        urcl_optimovel(extract_target_pos(raw_point, TRAJ_TARGET_INDEX, TARGET_IS_POSE[point_type]), acceleration, velocity, blend_radius)
+      elif point_type == MOTION_TYPE_MOVEC or point_type == MOTION_TYPE_MOVEC_JOINT or point_type == MOTION_TYPE_MOVEC_JOINT_POSE or point_type == MOTION_TYPE_MOVEC_POSE_JOINT:
+        local mode = raw_point[TRAJ_MOTION_PARAMETER_INDEX] / MULT_jointstate
+        movec(extract_target_pos(raw_point, TRAJ_VIA_INDEX, VIA_IS_POSE[point_type]), extract_target_pos(raw_point, TRAJ_TARGET_INDEX, TARGET_IS_POSE[point_type]), acceleration, velocity, blend_radius, mode)
+      else:
+        recognized = False
+        textmsg("Unknown motion type given:", point_type)
+        request_trajectory_cleanup()
+        stopj(STOPJ_ACCELERATION)
+        wait_for_trajectory_cleanup()
+        trajectory_result = TRAJECTORY_RESULT_FAILURE
+      end
+      # A non-spline move does not continue the previous spline. The spline branch
+      # above updates these itself.
+      if recognized and point_type != MOTION_TYPE_SPLINE:
+        spline_qdd = ZERO_JOINT_VECTOR
+        spline_qd = ZERO_JOINT_VECTOR
+      end
+      # Only a point we actually executed can end the first point of the move.
+      # Sitting after the branches instead, as this once did, a discarded point
+      # would clear the flag and the first point we do execute would lose its
+      # first point handling. The failed read branches below all end the loop.
+      is_first_point = False
+    else:
+      if was_streaming_at_start and not trajectory_streaming and trajectory_points_left < 0:
+        # Race: STREAM_END was processed after the consumer had already
+        # drained every streamed point. The dispatcher's math zeroed
+        # trajectory_points_left, then this iteration's decrement pushed
+        # it below zero. No further points are expected; exit cleanly.
+        # Note: trajectory_points_left >= 0 here means the consumer still
+        # expected unread points - that is a genuine underrun (either
+        # producer/STREAM_END count mismatch or a delayed STREAM_END
+        # arrived during a real underrun) and must be reported as
+        # FAILURE rather than silently truncated.
+        trajectory_points_left = 0
+      else:
+        textmsg("Receiving trajectory point failed!")
+        trajectory_result = TRAJECTORY_RESULT_FAILURE
+        if trajectory_streaming and my_move_id != 0:
+          # We underran mid-stream, with no STREAM_END, so trajectory_points_left
+          # still holds the open ended STREAMING_SENTINEL rather than a real
+          # count. Left that way, the cleanup before the next trajectory command
+          # bounds its drain by it, runs unbounded, and swallows that command's
+          # points. A finite trajectory, or a stream STREAM_END has closed, leaves
+          # a genuine count that the cleanup needs, so we reset only while a
+          # stream is still open.
+          #
+          # Resetting is only safe with move identifiers in use. It leaves
+          # whatever the producer wrote after the underrun in the socket, and it
+          # is the identifiers that keep the next move from executing those
+          # points. Without them, the unbounded drain is the lesser harm, since
+          # it fails the next move rather than running stale points, so we leave
+          # things as they were before identifiers existed.
+          trajectory_streaming = False
+          trajectory_points_left = 0
+        end
+      end
+    end
+  end
+  exit_critical
+  stopj(STOPJ_ACCELERATION)
+  socket_send_int(trajectory_result, "trajectory_socket")
+  textmsg("Trajectory finished with result ", trajectory_result_to_str(trajectory_result))
+end
+
+# Thread to cleanup the remaining trajectory_points_left when trajectory canceled
+thread clearTrajectoryPointsThread():
+  local reads = 0
+  local limit = 0
+  local timeout = 0.5
+
+  {% if ROBOT_SOFTWARE_VERSION >= v10.0.0 %}
+    limit = 20
+  {% else %}
+    limit = 10
+  {% endif %}
+
+  while trajectory_points_left > 0:
+    # We have to read a whole record here, move identifier included. One field
+    # short would leave the trailing integer of every drained record behind and
+    # put every later read on this socket out of step with the stream.
+    raw_point = socket_read_binary_integer(TRAJECTORY_DATA_DIMENSION, "trajectory_socket", timeout)
+    if raw_point[SOCKET_READ_COUNT_INDEX] <= 0:
+      trajectory_points_left = 0
+      textmsg("No more trajectory points in the buffer. Resetting trajectory_points_left to 0.")
+      break
+    end
+    trajectory_points_left = trajectory_points_left - 1
+    reads = reads + 1
+    if reads >= limit:
+      sync()
+      reads = 0
+    end
+  end
+  textmsg("Trajectory point buffer cleared successfully.")
+  trajectory_cleanup_running = False
+end
+
+# Checks that the thread is only called once
+def request_trajectory_cleanup():
+  if not trajectory_cleanup_running:
+    trajectory_cleanup_running = True
+    thread_clear = run clearTrajectoryPointsThread()
+  end
+end
+
+# Wait until the trajectory cleanup has finished
+def wait_for_trajectory_cleanup():
+  join thread_clear
+  thread_clear = 0
+end
+
+# Helpers for speed control
+def set_speedl(twist):
+  cmd_twist = twist
+  control_mode = MODE_SPEEDL
+end
+
+thread speedlThread():
+  textmsg("ExternalControl: Starting speedl thread")
+  while control_mode == MODE_SPEEDL:
+    twist = cmd_twist
+    speedl(twist, 40.0, steptime)
+  end
+  textmsg("ExternalControl: speedl thread ended")
+  stopj(STOPJ_ACCELERATION)
+end
+
+thread servoThreadP():
+  textmsg("ExternalControl: Starting pose servo thread")
+  state = SERVO_IDLE
+  while control_mode == MODE_POSE:
+    enter_critical
+    q = cmd_servo_q
+    do_extrapolate = False
+    if (cmd_servo_state == SERVO_IDLE):
+      do_extrapolate = True
+    end
+    state = cmd_servo_state
+    if cmd_servo_state > SERVO_UNINITIALIZED:
+      cmd_servo_state = SERVO_IDLE
+    end
+
+    if do_extrapolate:
+      extrapolate_count = extrapolate_count + 1
+      if extrapolate_count > extrapolate_max_count:
+        extrapolate_max_count = extrapolate_count
+      end
+
+      q = extrapolate()
+      servoj(q, t=steptime, {{SERVO_J_REPLACE}})
+
+    elif state == SERVO_RUNNING:
+      extrapolate_count = 0
+      servoj(q, t=steptime, {{SERVO_J_REPLACE}})
+    else:
+      extrapolate_count = 0
+      sync()
+    end
+    exit_critical
+  end
+  textmsg("ExternalControl: pose servo thread ended")
+  stopj(STOPJ_ACCELERATION)
+end
+
+def tool_contact_detection():
+  # Detect tool contact in the directions that the TCP is moving
+  step_back = tool_contact(direction = get_actual_tcp_speed())
+
+  # If tool contact is detected stop movement and move back to intial contact point
+  if step_back > 0:
+    if control_mode == MODE_FORWARD:
+      kill thread_trajectory
+      request_trajectory_cleanup()
+    elif control_mode == MODE_FREEDRIVE:
+      textmsg("ExternalControl: Leaving freedrive mode")
+      end_freedrive_mode()
+    else:
+      kill thread_move
+    end
+
+    # Set control mode to tool in contact, should be cleared by stopping tool contact detection
+    control_mode = MODE_TOOL_IN_CONTACT
+    textmsg("ExternalControl: Tool contact detected")
+    stopl(3)
+    wait_for_trajectory_cleanup()
+    # Move to initial contact point
+    q = get_actual_joint_positions_history(step_back)
+    movel(q)
+    socket_send_int(UNTIL_TOOL_CONTACT_RESULT_SUCCESS, "script_command_socket")
+    textmsg("tool contact detected")
+  end
+end
+
+# Thread to receive one shot script commands, the commands shouldn't be blocking
+thread script_commands():
+  while control_mode > MODE_STOPPED:
+    raw_command = socket_read_binary_integer(SCRIPT_COMMAND_DATA_DIMENSION, "script_command_socket", 0)
+    if raw_command[SOCKET_READ_COUNT_INDEX] > 0:
+      command = raw_command[SCRIPT_CMD_ID_INDEX]
+      if command == ZERO_FTSENSOR:
+        zero_ftsensor()
+      elif command == SET_PAYLOAD:
+        mass = raw_command[SCRIPT_CMD_MASS_INDEX] / MULT_jointstate
+        cog = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_COG_INDEX, ZERO_SENSOR_VECTOR)
+        set_payload(mass, cog)
+      elif command == SET_GRAVITY:
+        gravity = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_GRAVITY_INDEX, ZERO_SENSOR_VECTOR)
+        set_gravity(gravity)
+      elif command == SET_TOOL_VOLTAGE:
+        tool_voltage = raw_command[SCRIPT_CMD_TOOL_VOLTAGE_INDEX] / MULT_jointstate
+        set_tool_voltage(tool_voltage)
+      elif command == START_FORCE_MODE:
+        task_frame = extract_pose_data(raw_command, MULT_jointstate, SCRIPT_CMD_FORCE_TASK_FRAME_INDEX)
+        selection_vector = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_FORCE_SELECTION_VECTOR_INDEX, ZERO_FORCE_VECTOR)
+        wrench = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_FORCE_WRENCH_INDEX, ZERO_FORCE_VECTOR)
+        force_type = raw_command[SCRIPT_CMD_FORCE_TYPE_INDEX] / MULT_jointstate
+        force_limits = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_FORCE_LIMITS_INDEX, ZERO_FORCE_VECTOR)
+        force_mode_set_damping(raw_command[SCRIPT_CMD_FORCE_DAMPING_INDEX] / MULT_jointstate)
+        # Check whether script is running on CB3 or e-series. Gain scaling can only be set on e-series robots.
+        # step time = 0.008: CB3 robot
+        # Step time = 0.002: e-series robot
+        if (get_steptime() < 0.008):
+          force_mode_set_gain_scaling(raw_command[SCRIPT_CMD_FORCE_GAIN_SCALING_INDEX] / MULT_jointstate)
+        end
+        force_mode(task_frame, selection_vector, wrench, force_type, force_limits)
+      elif command == END_FORCE_MODE:
+        end_force_mode()
+      elif command == START_TOOL_CONTACT:
+        tool_contact_running = True
+      elif command == END_TOOL_CONTACT:
+        if control_mode != MODE_TOOL_IN_CONTACT:
+          # If tool contact hasn't been detected send canceled result
+          socket_send_int(UNTIL_TOOL_CONTACT_RESULT_CANCELED, "script_command_socket")
+        end
+        tool_contact_running = False
+      elif command == SET_FRICTION_COMPENSATION:
+        friction_compensation_mode = FRICTION_COMP_MODE_FRICTION_LEGACY
+        deprecated_friction_compensation_enabled = (raw_command[SCRIPT_CMD_FRICTION_COMP_ENABLED_INDEX] != 0)
+      elif command == SET_FRICTION_SCALES:
+        friction_compensation_mode = FRICTION_COMP_MODE_FRICTION_SCALES
+        viscous_scale = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_VISCOUS_SCALE_INDEX, ZERO_JOINT_VECTOR)
+        coulomb_scale = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_COULOMB_SCALE_INDEX, ZERO_JOINT_VECTOR)
+      elif command == SET_TARGET_PAYLOAD:
+        mass = raw_command[SCRIPT_CMD_MASS_INDEX] / MULT_jointstate
+        cog = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_COG_INDEX, ZERO_SENSOR_VECTOR)
+        inertia = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_INERTIA_INDEX, ZERO_FORCE_VECTOR)
+        transition_time = raw_command[SCRIPT_CMD_TRANSITION_TIME_INDEX] / MULT_time
+        {% if ROBOT_SOFTWARE_VERSION >= v5.10.0 %}
+          set_target_payload(mass, cog, inertia, transition_time)
+        {% else %}
+          set_payload(mass, cog)
+          textmsg("PolyScope < 5.10.0. Inertia and transition_time ignored.")
+        {% endif %}
+      elif command == FT_RTDE_INPUT_ENABLE:
+        if raw_command[SCRIPT_CMD_FT_ENABLED_INDEX] == 0:
+          enabled = False
+        else:
+          enabled = True
+        end
+        sensor_mass = raw_command[SCRIPT_CMD_FT_SENSOR_MASS_INDEX] / MULT_jointstate
+        sensor_offset = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_FT_SENSOR_OFFSET_INDEX, ZERO_SENSOR_VECTOR)
+        sensor_cog = extract_array_data(raw_command, MULT_jointstate, SCRIPT_CMD_FT_SENSOR_COG_INDEX, ZERO_SENSOR_VECTOR)
+        textmsg("calling ft_rtde_input_enable(",
+          str_cat(enabled, str_cat(", ",
+            str_cat(sensor_mass, str_cat(", ",
+              str_cat(to_str(sensor_offset), str_cat(", ",
+                str_cat(to_str(sensor_cog), ")"))))))))
+        {% if ROBOT_SOFTWARE_VERSION >= v5.9.1 %}
+        ft_rtde_input_enable(enabled, sensor_mass, sensor_offset, sensor_cog)
+        {% elif ROBOT_SOFTWARE_VERSION < v5.0.0 %}
+          {% if ROBOT_SOFTWARE_VERSION >= v3.14.1 %}
+        ft_rtde_input_enable(enabled, sensor_mass, sensor_offset, sensor_cog)
+          {% else %}
+        # PolyScope earlier than 3.14.1
+        # This has a known error that the resulting torques are computed with opposite sign.
+        enable_external_ft_sensor(enabled, sensor_mass, sensor_offset, sensor_cog)
+          {% endif %}
+        {% else %}
+        # PolyScope 5.0.0 - 5.9.0
+        # This has a known error that the resulting torques are computed with opposite sign.
+        enable_external_ft_sensor(enabled, sensor_mass, sensor_offset, sensor_cog)
+        {% endif %}
+      elif command == SET_TCP_OFFSET:
+        tcp_offset = extract_pose_data(raw_command, MULT_jointstate, SCRIPT_CMD_TCP_OFFSET_INDEX)
+        set_tcp(tcp_offset)
+      elif command == SET_TOOL_T2_VOLTAGE:
+        tool_voltage_t2 = raw_command[SCRIPT_CMD_TOOL_VOLTAGE_INDEX] / MULT_jointstate
+        {% if ROBOT_SOFTWARE_VERSION >= v10.15.0 %}
+        set_power_output("T2_V", tool_voltage_t2)
+        {% else %}
+        textmsg("Tool voltage T2 requires PolyScope X 10.15.0 or later. Ignored.")
+        {% endif %}
+      end
+    end
+  end
+end
+
+###
+# @brief Attempts to open a socket connection multiple times until success or max attempts are reached.
+#
+# Tries to establish a TCP socket connection to the specified host and port using the provided names.
+# Between attempts, the function waits for a fixed duration (dt). If a connection is established
+# before reaching the maximum number of attempts, the function returns True, otherwise it returns False.
+#
+# @param host           string   The target server IP or hostname to connect to.
+# @param port           number   The TCP port number on the server.
+# @param name           string   The name used to identify the socket in URScript.
+# @param max_attempts   number   Maximum number of connection attempts (default: 5).
+# @param dt             number   Delay in seconds between attempts (default: 0.2 s).
+#
+# @returns bool True if the socket was successfully opened, False otherwise.
+###
+def connect_socket_with_retry(host, port, name, max_attempts=5, dt=0.2):
+  attempt = 0
+  while attempt < max_attempts:
+    if socket_open(host, port, name):
+      textmsg("Successfully connected to ", name)
+      return True
+    end
+    sleep(dt)
+    attempt = attempt + 1
+  end
+  return False
+end
+
+# HEADER_END
+
+# NODE_CONTROL_LOOP_BEGINS
+
+# Attempt to establish the three required socket connections, if at least one socket is still disconnected,
+# a popup is shown and the loop continues until all three flags are True.
+traj_flag = False
+com_flag = False
+rev_flag = False
+while not (traj_flag and com_flag and rev_flag):
+  if not traj_flag:
+    traj_flag = connect_socket_with_retry("{{SERVER_IP_REPLACE}}", {{TRAJECTORY_SERVER_PORT_REPLACE}}, "trajectory_socket")
+  end
+
+  if traj_flag and not com_flag:
+    com_flag = connect_socket_with_retry("{{SERVER_IP_REPLACE}}", {{SCRIPT_COMMAND_SERVER_PORT_REPLACE}}, "script_command_socket")
+  end
+
+  if traj_flag and com_flag and not rev_flag:
+    rev_flag = connect_socket_with_retry("{{SERVER_IP_REPLACE}}", {{SERVER_PORT_REPLACE}}, "reverse_socket")
+  end
+
+  if not (traj_flag and com_flag and rev_flag):
+    error_str = str_cat(
+        str_cat("Trajectory socket ({{TRAJECTORY_SERVER_PORT_REPLACE}}) connected: ", traj_flag), str_cat(
+          str_cat("<br/>Script command socket ({{SCRIPT_COMMAND_SERVER_PORT_REPLACE}}) connected: ", com_flag), str_cat(
+            str_cat("<br/>Reverse socket ({{SERVER_PORT_REPLACE}}) connected: ", rev_flag),
+            "<br/><br/>Please check that the external control end at {{SERVER_IP_REPLACE}} is running correctly. Press 'Continue' to retry.")))
+
+    if traj_flag:
+      socket_close("trajectory_socket")
+      traj_flag = False
+    end
+
+    if com_flag:
+      socket_close("script_command_socket")
+      com_flag = False
+    end
+
+    popup(error_str, title="Error connecting to remote", blocking=True, error=True)
+  end
+end
+
+control_mode = MODE_UNINITIALIZED
+thread_move = 0
+thread_trajectory = 0
+thread_clear = 0
+trajectory_points_left = 0
+textmsg("ExternalControl: External control active")
+global read_timeout = 0.0 # First read is blocking
+thread_script_commands = run script_commands()
+while control_mode > MODE_STOPPED:
+  enter_critical
+  params_mult = socket_read_binary_integer(REVERSE_INTERFACE_DATA_DIMENSION, "reverse_socket", read_timeout)
+  if params_mult[SOCKET_READ_COUNT_INDEX] > 0:
+
+    # Convert read timeout from milliseconds to seconds
+    read_timeout = params_mult[REVERSE_READ_TIMEOUT_INDEX] / 1000.0
+
+    if control_mode != params_mult[REVERSE_CONTROL_MODE_INDEX]:
+      # Clear remaining trajectory points
+      if control_mode == MODE_FORWARD:
+        kill thread_trajectory
+        if trajectory_points_left > 0:
+          request_trajectory_cleanup()
+          stopj(STOPJ_ACCELERATION)
+          wait_for_trajectory_cleanup()
+          socket_send_int(TRAJECTORY_RESULT_CANCELED, "trajectory_socket")
+        end
+        # Stop freedrive
+      elif control_mode == MODE_FREEDRIVE:
+        textmsg("ExternalControl: Leaving freedrive mode")
+        end_freedrive_mode()
+      end
+
+      # If tool is in contact, tool contact should be ended before switching control mode
+      if control_mode == MODE_TOOL_IN_CONTACT:
+        if tool_contact_running == False:
+          control_mode = params_mult[REVERSE_CONTROL_MODE_INDEX]
+        end
+      else:
+        control_mode = params_mult[REVERSE_CONTROL_MODE_INDEX]
+        join thread_move
+      end
+      if control_mode == MODE_SERVOJ:
+        cmd_servo_q = get_joint_positions()
+        thread_move = run servoThread()
+      elif control_mode == MODE_SPEEDJ:
+        thread_move = run speedThread()
+      elif control_mode == MODE_TORQUE:
+        thread_move = run torqueThread()
+      elif control_mode == MODE_FORWARD:
+        textmsg("ExternalControl: Starting trajectory mode")
+        kill thread_move
+        stopj(STOPJ_ACCELERATION)
+      elif control_mode == MODE_SPEEDL:
+        thread_move = run speedlThread()
+      elif control_mode == MODE_POSE:
+        cmd_servo_q = get_joint_positions()
+        thread_move = run servoThreadP()
+      elif control_mode == MODE_IDLE:
+        textmsg("ExternalControl: Entering idle mode")
+      end
+    end
+
+    # Update the motion commands with new parameters
+    if control_mode == MODE_SERVOJ:
+      q = extract_array_data(params_mult, MULT_jointstate, REVERSE_PAYLOAD_INDEX, ZERO_JOINT_VECTOR)
+      set_servo_setpoint(q)
+    elif control_mode == MODE_SPEEDJ:
+      qd = extract_array_data(params_mult, MULT_jointstate, REVERSE_PAYLOAD_INDEX, ZERO_JOINT_VECTOR)
+      set_speed(qd)
+    elif control_mode == MODE_TORQUE:
+      torque = extract_array_data(params_mult, MULT_jointstate, REVERSE_PAYLOAD_INDEX, ZERO_JOINT_VECTOR)
+      set_torque(torque)
+    elif control_mode == MODE_FORWARD:
+      if trajectory_cleanup_running:
+          textmsg("Trajectory buffer cleanup in progress, new trajectory ignored")
+          popup("Trajectory buffer cleanup in progress, new trajectory ignored", error = True, blocking = True)
+      elif params_mult[REVERSE_TRAJECTORY_ACTION_INDEX] == TRAJECTORY_MODE_RECEIVE:
+        kill thread_trajectory
+        request_trajectory_cleanup()
+        wait_for_trajectory_cleanup()
+        # This is a legacy finite trajectory; ensure trajectory_streaming
+        # does not leak in from any prior streaming session.
+        trajectory_streaming = False
+        # Adopt the identifier this move announced before spawning the thread, so
+        # that it knows which points are its own from its first read.
+        trajectory_move_id = params_mult[REVERSE_TRAJECTORY_MOVE_ID_INDEX]
+        trajectory_points_left = params_mult[REVERSE_TRAJECTORY_POINT_COUNT_INDEX]
+        thread_trajectory = run trajectoryThread()
+      elif params_mult[REVERSE_TRAJECTORY_ACTION_INDEX] == TRAJECTORY_MODE_STREAM_START:
+        kill thread_trajectory
+        request_trajectory_cleanup()
+        wait_for_trajectory_cleanup()
+        trajectory_streaming = True
+        trajectory_move_id = params_mult[REVERSE_TRAJECTORY_MOVE_ID_INDEX]
+        trajectory_points_left = STREAMING_SENTINEL
+        thread_trajectory = run trajectoryThread()
+      elif params_mult[REVERSE_TRAJECTORY_ACTION_INDEX] == TRAJECTORY_MODE_STREAM_END:
+        # Guard against a stray STREAM_END applied outside an active
+        # streaming session (during a finite trajectory, after a cancel,
+        # or as a second STREAM_END after the first). The sentinel-based
+        # math below is only meaningful while trajectory_points_left is
+        # known to be derived from STREAMING_SENTINEL; outside of that,
+        # applying it would corrupt trajectory_points_left.
+        if trajectory_streaming:
+          # params_mult[REVERSE_TRAJECTORY_POINT_COUNT_INDEX] is the total
+          # count of spline points the producer wrote to the trajectory
+          # socket since STREAM_START. The
+          # trajectoryThread has decremented trajectory_points_left once per
+          # consumed point starting from STREAMING_SENTINEL, so the consumed
+          # count is (STREAMING_SENTINEL - trajectory_points_left). The
+          # unread remainder still in the OS socket buffer is therefore
+          # the producer's total minus the consumer's consumed count.
+          trajectory_points_left = params_mult[REVERSE_TRAJECTORY_POINT_COUNT_INDEX] - (STREAMING_SENTINEL - trajectory_points_left)
+          trajectory_streaming = False
+        end
+      elif params_mult[REVERSE_TRAJECTORY_ACTION_INDEX] == TRAJECTORY_MODE_CANCEL:
+        textmsg("cancel received")
+        kill thread_trajectory
+        # The streaming session, if any, has been forcibly ended; clear
+        # the flag so a subsequent stray STREAM_END is a no-op.
+        if trajectory_streaming:
+          # In streaming mode, a cancel should come with the total count, just like a STREAM_END.
+          trajectory_points_left = params_mult[REVERSE_TRAJECTORY_POINT_COUNT_INDEX] - (STREAMING_SENTINEL - trajectory_points_left)
+          trajectory_streaming = False
+        end
+        request_trajectory_cleanup()
+        stopj(STOPJ_ACCELERATION)
+        wait_for_trajectory_cleanup()
+        socket_send_int(TRAJECTORY_RESULT_CANCELED, "trajectory_socket")
+      end
+    elif control_mode == MODE_SPEEDL:
+      twist = extract_array_data(params_mult, MULT_jointstate, REVERSE_PAYLOAD_INDEX, ZERO_FORCE_VECTOR)
+      set_speedl(twist)
+    elif control_mode == MODE_POSE:
+      pose = extract_pose_data(params_mult, MULT_jointstate, REVERSE_PAYLOAD_INDEX)
+      set_servo_setpoint(get_inverse_kin(pose, cmd_servo_q))
+    elif control_mode == MODE_FREEDRIVE:
+      if params_mult[REVERSE_FREEDRIVE_ACTION_INDEX] == FREEDRIVE_MODE_START:
+        textmsg("ExternalControl: Entering freedrive mode")
+        freedrive_mode()
+      elif params_mult[REVERSE_FREEDRIVE_ACTION_INDEX] == FREEDRIVE_MODE_STOP:
+        textmsg("ExternalControl: Leaving freedrive mode")
+        end_freedrive_mode()
+      end
+    end
+    # Tool contact is running, but hasn't been detected
+    if tool_contact_running == True and control_mode != MODE_TOOL_IN_CONTACT:
+      tool_contact_detection()
+    end
+  else:
+    textmsg("Socket timed out waiting for command on reverse_socket. The script will exit now.")
+    if control_mode == MODE_FREEDRIVE:
+      end_freedrive_mode()
+    end
+    control_mode = MODE_STOPPED
+    kill thread_move
+    kill thread_trajectory
+    kill thread_script_commands
+    stopj(STOPJ_ACCELERATION)
+    halt
+  end
+  exit_critical
+end
+
+textmsg("ExternalControl: Stopping communication and control")
+join thread_move
+kill thread_trajectory
+kill thread_script_commands
+stopj(STOPJ_ACCELERATION)
+textmsg("ExternalControl: All threads ended")
+socket_close("reverse_socket")
+socket_close("trajectory_socket")
+socket_close("script_command_socket")
+
+# NODE_CONTROL_LOOP_ENDS

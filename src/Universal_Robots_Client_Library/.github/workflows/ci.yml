@@ -1,0 +1,601 @@
+name: Integration tests
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/ci.yml'
+      - '3rdparty/**'
+      - 'CMakeLists.txt'
+      - 'ur_client_libraryConfig.cmake'
+      - 'include/**'
+      - 'src/**'
+      - 'examples/**'
+      - 'tests/**'
+      - 'resources/**'
+      - 'scripts/**'
+      - 'run_examples.sh'
+      - '.clang-tidy'
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: '38 2 * * *'
+
+# A new commit on the same branch cancels the run still in progress. The event
+# name keeps scheduled and manually dispatched runs out of that group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+jobs:
+  ubuntu_build:
+    name: ubuntu_build
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build-tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ccache
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu-build-${{ github.sha }}
+          restore-keys: ccache-ubuntu-build-
+      - name: configure
+        run: >
+          mkdir build &&
+          cd build &&
+          cmake ..
+          -DBUILDING_TESTS=1
+          -DINTEGRATION_TESTS=1
+          -DWITH_ASAN=ON
+          -DPRIMARY_CLIENT_STRICT_PARSING_=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        env:
+          CXXFLAGS: -g -O2 -fprofile-arcs -ftest-coverage
+          CFLAGS: -g -O2 -fprofile-arcs -ftest-coverage
+          LDFLAGS: -fprofile-arcs -ftest-coverage
+      - name: build
+        id: build
+        run: cmake --build build --config Debug
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+      - name: Archive CMake build directory
+        if: steps.build.outcome == 'success'
+        run: tar -czf build.tar.gz build
+      - name: Upload CMake build archive
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          path: build.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+          archive: false
+
+  unit_coverage:
+    name: unit_coverage
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build-tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ccache gcovr
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-unit-coverage-${{ github.sha }}
+          restore-keys: ccache-unit-coverage-
+      - name: configure
+        run: >
+          mkdir build &&
+          cd build &&
+          cmake ..
+          -DBUILDING_TESTS=1
+          -DINTEGRATION_TESTS=0
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        env:
+          CXXFLAGS: -g -O2 -fprofile-arcs -ftest-coverage
+          CFLAGS: -g -O2 -fprofile-arcs -ftest-coverage
+          LDFLAGS: -fprofile-arcs -ftest-coverage
+      - name: build
+        run: cmake --build build --config Debug
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+      - name: test
+        run: cd build && ctest --output-on-failure --output-junit junit.xml -j $(nproc)
+      - name: gcovr
+        run: cd build && gcovr -r .. --xml coverage.xml --gcov-ignore-parse-errors negative_hits.warn_once_per_file --exclude "../3rdparty"
+      - name: Upload coverage reports to Codecov with GitHub Action
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: true
+          files: build/coverage.xml
+          flags: unit
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  run_tests:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    name: run_tests (${{matrix.env.URSIM_VERSION}}-${{matrix.env.ROBOT_MODEL}})
+    needs: ubuntu_build
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - ROBOT_MODEL: 'ur5'
+            URSIM_VERSION: '3.14.3'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/cb3'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '5.9.4'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur20'
+            URSIM_VERSION: 'latest'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '10.7.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '10.11.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '10.12.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.12.0/ur5e'
+          - ROBOT_MODEL: 'ur7e'
+            URSIM_VERSION: '10.13.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.13.0/ur7e'
+            POLYSCOPE_X_WITH_REMOTE_CONTROL: 'true'
+            CITADEL_DB_FOLDER: 'tests/resources/dockerursim/citadelDB/10.13.0'
+          - ROBOT_MODEL: 'ur7e'
+            URSIM_VERSION: '10.14.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.14.0/ur7e'
+            POLYSCOPE_X_WITH_REMOTE_CONTROL: 'true'
+            CITADEL_DB_FOLDER: 'tests/resources/dockerursim/citadelDB/10.14.0'
+          - ROBOT_MODEL: 'ur17g-1300'
+            URSIM_VERSION: '10.15.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.15.0/ur17g-1300'
+            POLYSCOPE_X_WITH_REMOTE_CONTROL: 'true'
+            CITADEL_DB_FOLDER: 'tests/resources/dockerursim/citadelDB/10.15.0'
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: start ursim
+        run: |
+          CITADEL_DB_ARG=""
+          if [ -n "$CITADEL_DB_FOLDER" ]; then
+            CITADEL_DB_ARG="-c $CITADEL_DB_FOLDER"
+          fi
+          scripts/start_ursim.sh -m $ROBOT_MODEL -v $URSIM_VERSION -p $PROGRAM_FOLDER $CITADEL_DB_ARG -d -f DISABLED
+        env:
+          DOCKER_RUN_OPTS: --network ursim_net
+          ROBOT_MODEL: ${{matrix.env.ROBOT_MODEL}}
+          URSIM_VERSION: ${{matrix.env.URSIM_VERSION}}
+          PROGRAM_FOLDER: ${{matrix.env.PROGRAM_FOLDER}}
+          CITADEL_DB_FOLDER: ${{matrix.env.CITADEL_DB_FOLDER || ''}}
+      - id: check_polyscopex
+        run: |
+          if [[ "${{matrix.env.URSIM_VERSION}}" == "10."* ]]; then
+            echo "is_polyscopex=true" >> $GITHUB_OUTPUT
+          else
+            echo "is_polyscopex=false" >> $GITHUB_OUTPUT
+          fi
+      - name: setup chrome
+        uses: browser-actions/setup-chrome@v2
+      - name: Download CMake build archive
+        uses: actions/download-artifact@v8
+        with:
+          name: build.tar.gz
+      - name: Extract CMake build directory
+        run: tar -xzf build.tar.gz
+      - name: Create folder for test artifacts
+        run: mkdir -p test_artifacts/screenshots
+      - name: Wait for robot to boot
+        if: ${{ matrix.env.URSIM_VERSION != '10.7.0' }}
+        run: scripts/wait_robot_booted.py 192.168.56.101
+      - name: Access PolyScope
+        if: ${{ steps.check_polyscopex.outputs.is_polyscopex  == 'true' }}
+        run: chrome --no-sandbox --disable-settuid-sandbox --headless=new 192.168.56.101 &
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install Python dependencies
+        run: pip install pandas lxml
+      - name: Install Playwright for PolyScope X screenshots
+        if: ${{ steps.check_polyscopex.outputs.is_polyscopex == 'true' }}
+        run: pip install playwright && playwright install chromium
+      - name: test
+        id: test
+        run: cd build && ctest --output-on-failure --output-junit junit.xml
+        env:
+          URSIM_VERSION: ${{matrix.env.URSIM_VERSION}}
+          POLYSCOPE_X_TESTS_WITH_REMOTE_CONTROL: ${{matrix.env.POLYSCOPE_X_WITH_REMOTE_CONTROL || ''}}
+          POLYSCOPE_X_SCREENSHOT_DIR: ${{github.workspace}}/test_artifacts/screenshots
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: true
+          files: build/junit.xml
+          report_type: test_results
+          flags: ${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+          name: integration-${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - name: Upload junit.xml
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_junit
+          path: build/junit.xml
+          if-no-files-found: warn
+          retention-days: 10
+      - name: run examples
+        id: examples
+        if: ${{ !cancelled() && steps.test.outcome == 'success' }}
+        run: ./run_examples.sh "192.168.56.101" 1
+      - name: install gcovr
+        if: ${{ !cancelled() && steps.examples.outcome == 'success' }}
+        run: sudo apt-get install -y gcovr
+      - name: gcovr
+        id: gcovr
+        if: ${{ !cancelled() && steps.examples.outcome == 'success' }}
+        run: cd build && gcovr -r .. --xml coverage.xml --gcov-ignore-parse-errors negative_hits.warn_once_per_file --exclude "../3rdparty"
+      - name: Upload coverage reports to Codecov with GitHub Action
+        if: ${{ !cancelled() && steps.gcovr.outcome == 'success' }}
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: true
+          files: build/coverage.xml
+          flags: ${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+          name: integration-${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - name: Generate URSim log files
+        if: ${{ !cancelled() && steps.check_polyscopex.outputs.is_polyscopex == 'false' }}
+        run: |
+          nc -q 1 192.168.56.101 29999 <<END
+          saveLog
+          END
+          mkdir -p ursim_logs
+          docker cp ursim:/ursim/URControl.log ursim_logs/URControl.log
+          docker cp ursim:/ursim/polyscope.log ursim_logs/polyscope.log
+          docker cp ursim:/ursim/log_history.txt ursim_logs/log_history.txt
+      - name: Copy flight reports
+        if: ${{ failure() && steps.check_polyscopex.outputs.is_polyscopex == 'false' }}
+        run: |
+          mkdir -p ursim_logs/flightreports
+          docker cp ursim:/ursim/flightreports/. ursim_logs/flightreports/
+      - name: Upload logfiles
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.check_polyscopex.outputs.is_polyscopex == 'false' }}
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_URSim_Logs
+          path: ursim_logs
+          if-no-files-found: warn
+          retention-days: 10
+      - name: Capture PolyScope X URSim logs
+        if: ${{ !cancelled() && steps.check_polyscopex.outputs.is_polyscopex == 'true' }}
+        run: docker logs ursim > test_artifacts/ursim_docker.log 2>&1
+      - name: Upload PolyScope X URSim logs
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.check_polyscopex.outputs.is_polyscopex == 'true' }}
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_URSim_Logs
+          path: test_artifacts/ursim_docker.log
+          if-no-files-found: warn
+          retention-days: 10
+      - name: Upload test artifacts
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_test_artifacts
+          path: test_artifacts
+          if-no-files-found: warn
+          retention-days: 10
+      - name: Upload PolyScope X screenshots
+        uses: actions/upload-artifact@v7
+        if: ${{ failure() && steps.check_polyscopex.outputs.is_polyscopex == 'true' }}
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_screenshots
+          path: test_artifacts/screenshots
+          if-no-files-found: ignore
+          retention-days: 10
+      - name: Upload generated scripts
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_generated_scripts
+          path: test_artifacts/generated_scripts
+          if-no-files-found: warn
+          retention-days: 10
+
+  robot_model_check:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    needs: ubuntu_build
+    name: check_model (${{matrix.env.URSIM_VERSION}}-${{matrix.env.ROBOT_MODEL}})
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - ROBOT_MODEL: 'ur3'
+            URSIM_VERSION: '3.14.3'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/cb3'
+          - ROBOT_MODEL: 'ur5'
+            URSIM_VERSION: '3.15.8'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/cb3'
+          - ROBOT_MODEL: 'ur10'
+            URSIM_VERSION: '3.15.8'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/cb3'
+          - ROBOT_MODEL: 'ur3e'
+            URSIM_VERSION: '5.9.4'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '5.12.8'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur7e'
+            URSIM_VERSION: '5.22.2'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur10e'
+            URSIM_VERSION: '5.15.2'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur12e'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur16e'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur8long'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur15'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur18'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur20'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur30'
+            URSIM_VERSION: '5.25.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/e-series'
+          - ROBOT_MODEL: 'ur3e'
+            URSIM_VERSION: '10.11.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur5e'
+            URSIM_VERSION: '10.11.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur7e'
+            URSIM_VERSION: '10.11.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur10e'
+            URSIM_VERSION: '10.11.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur12e'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur16e'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur8long'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur15'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur18'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur20'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur30'
+            URSIM_VERSION: '10.12.1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur10g-1750'
+            URSIM_VERSION: '10.15.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur17g-1300'
+            URSIM_VERSION: '10.15.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+          - ROBOT_MODEL: 'ur18g-950'
+            URSIM_VERSION: '10.15.0'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex'
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: start ursim
+        run: |
+          scripts/start_ursim.sh -m $ROBOT_MODEL -v $URSIM_VERSION -p $PROGRAM_FOLDER -d -f DISABLED
+        env:
+          DOCKER_RUN_OPTS: --network ursim_net
+          ROBOT_MODEL: ${{matrix.env.ROBOT_MODEL}}
+          URSIM_VERSION: ${{matrix.env.URSIM_VERSION}}
+          PROGRAM_FOLDER: ${{matrix.env.PROGRAM_FOLDER}}
+      - name: Download CMake build archive
+        uses: actions/download-artifact@v8
+        with:
+          name: build.tar.gz
+      - name: Extract CMake build directory
+        run: tar -xzf build.tar.gz
+      - name: inspect build folder
+        run: ls -la build && ls -la build/tests
+      - name: Wait for robot to boot
+        run: scripts/wait_robot_booted.py 192.168.56.101
+      - name: test robot type
+        id: test
+        run: cd build && ctest -R PrimaryClientTest.test_robot_type --verbose --output-junit junit.xml
+        env:
+          URSIM_VERSION: ${{matrix.env.URSIM_VERSION}}
+          ROBOT_MODEL: ${{matrix.env.ROBOT_MODEL}}
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: true
+          files: build/junit.xml
+          report_type: test_results
+          flags: check_version_${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+          name: check-model-${{ matrix.env.ROBOT_MODEL }}-${{ matrix.env.URSIM_VERSION }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - name: Upload junit.xml
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check_model_${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_junit
+          path: build/junit.xml
+          if-no-files-found: warn
+          retention-days: 10
+      - name: Capture URSim logs
+        if: ${{ failure() }}
+        run: docker logs ursim > ursim_docker.log 2>&1
+      - name: Upload URSim logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check_model_${{matrix.env.ROBOT_MODEL}}_${{matrix.env.URSIM_VERSION}}_URSim_Logs
+          path: ursim_docker.log
+          if-no-files-found: warn
+          retention-days: 10
+
+  test_start_ursim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'  # Not needed with a .ruby-version, .tool-versions or mise.toml
+          bundler-cache: true  # runs 'bundle install' and caches installed gems automatically
+      - name: Setup Bats and bats libs
+        id: setup-bats
+        uses: bats-core/bats-action@4.0.0
+      - name: Install Ruby dependencies
+        run: bundle install
+      - name: Run unittests
+        shell: bash
+        env:
+          BATS_LIB_PATH: ${{ steps.setup-bats.outputs.lib-path }}
+        run: bundle exec bashcov --skip-uncovered bats tests/test_start_ursim.bats
+      - name: Upload coverage reports to Codecov with GitHub Action
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: true
+          flags: start_ursim
+          name: start-ursim
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  clang_tidy:
+    name: clang_tidy
+    runs-on: ubuntu-24.04
+    needs: ubuntu_build
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install clang-tidy
+        run: sudo apt-get update && sudo apt-get install -y clang-tidy
+      - name: Download CMake build archive
+        uses: actions/download-artifact@v8
+        with:
+          name: build.tar.gz
+      - name: Extract CMake build directory
+        run: tar -xzf build.tar.gz
+      - name: Run clang-tidy
+        run: |
+          set +e
+          set -o pipefail
+          # ubuntu_build uses GCC, so compile_commands.json contains GCC-only
+          # flags such as -Wno-maybe-uninitialized. Prepend
+          # -Wno-unknown-warning-option so clang-tidy does not fail on them.
+          run-clang-tidy \
+            -p build \
+            -quiet \
+            -extra-arg-before=-Wno-unknown-warning-option \
+            -header-filter='.*include/ur_client_library/.*' \
+            "${{ github.workspace }}/src" \
+            "${{ github.workspace }}/examples" \
+            "${{ github.workspace }}/tests" \
+            2>&1 | tee clang-tidy.log
+          status=${PIPESTATUS[0]}
+
+          python3 - "${{ github.workspace }}" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          workspace = Path(sys.argv[1]).resolve()
+          log = Path("clang-tidy.log").read_text(encoding="utf-8", errors="replace")
+          diag_re = re.compile(
+              r"^(.*?):(\d+):(\d+): (error|warning): (.*) \[([^\]]+)\]\s*$"
+          )
+          findings, failed_files = [], []
+          seen = set()
+          for raw in log.splitlines():
+              if raw.startswith("Error while processing "):
+                  path = raw[len("Error while processing "):].rstrip(".")
+                  if path not in seen:
+                      seen.add(path)
+                      failed_files.append(path)
+                  continue
+              match = diag_re.match(raw)
+              if not match:
+                  continue
+              path, line, col, severity, message, check = match.groups()
+              key = (path, line, col, severity, message, check)
+              if key in seen:
+                  continue
+              seen.add(key)
+              findings.append(key)
+
+          print()
+          print("================ clang-tidy summary ================")
+          if not findings and not failed_files:
+              print("No diagnostics.")
+          if findings:
+              print(f"{len(findings)} unique diagnostic(s):")
+              for path, line, col, severity, message, check in findings:
+                  try:
+                      rel = Path(path).resolve().relative_to(workspace)
+                  except ValueError:
+                      rel = Path(path)
+                  print(f"  {rel}:{line}:{col}: {severity}: {message} [{check}]")
+                  print(
+                      f"::{severity} file={rel},line={line},col={col},title={check}::{message}"
+                  )
+          if failed_files:
+              print(f"{len(failed_files)} file(s) failed to process:")
+              for path in failed_files:
+                  try:
+                      rel = Path(path).resolve().relative_to(workspace)
+                  except ValueError:
+                      rel = Path(path)
+                  print(f"  {rel}")
+          print("===================================================")
+          PY
+          exit $status
+      - name: Upload clang-tidy report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: clang-tidy.log
+          path: clang-tidy.log
+          if-no-files-found: error
+          retention-days: 5
+          archive: false
